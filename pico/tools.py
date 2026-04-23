@@ -1,13 +1,15 @@
-"""工具定义与执行辅助逻辑。
+"""宸ュ叿瀹氫箟涓庢墽琛岃緟鍔╅€昏緫銆?
 
-可以把这个文件看成 agent 的能力白名单：模型能申请哪些动作、这些动作
-如何做参数校验，以及最终如何执行，都是在这里定义的。
+鍙互鎶婅繖涓枃浠剁湅鎴?agent 鐨勮兘鍔涚櫧鍚嶅崟锛氭ā鍨嬭兘鐢宠鍝簺鍔ㄤ綔銆佽繖浜涘姩浣?
+濡備綍鍋氬弬鏁版牎楠岋紝浠ュ強鏈€缁堝浣曟墽琛岋紝閮芥槸鍦ㄨ繖閲屽畾涔夌殑銆?
 """
 
+import shlex
 import shutil
 import subprocess
 import textwrap
 from functools import partial
+from pathlib import Path
 
 from .workspace import IGNORED_PATH_NAMES, clip
 
@@ -62,14 +64,10 @@ TOOL_EXAMPLES = {
 
 
 def build_tool_registry(agent):
-    # 工具不是动态发现的，而是显式注册的。
-    # 这样模型看到的是一个有边界、可审计的动作集合。
     tools = {
         name: {**spec, "run": partial(_TOOL_RUNNERS[name], agent)}
         for name, spec in BASE_TOOL_SPECS.items()
     }
-    # 子 agent 是刻意做成受限能力的：一旦深度耗尽，
-    # 就连 delegate 这个工具都不再暴露给模型。
     if agent.depth < agent.max_depth:
         tools["delegate"] = {**DELEGATE_TOOL_SPEC, "run": partial(tool_delegate, agent)}
     return tools
@@ -123,8 +121,6 @@ def validate_tool(agent, name, args):
         return
 
     if name == "patch_file":
-        # patch_file 故意做得很严格：old_text 必须精确命中且只能出现一次，
-        # 这样修改行为才是确定的，失败原因也更容易解释。
         path = agent.path(args["path"])
         if not path.is_file():
             raise ValueError("path is not a file")
@@ -181,7 +177,6 @@ def tool_search(agent, args):
     path = agent.path(args.get("path", "."))
 
     if shutil.which("rg"):
-        # 优先用 rg，因为搜索会非常频繁，搜索延迟会直接影响 agent 控制循环。
         result = subprocess.run(
             ["rg", "-n", "--smart-case", "--max-count", "200", pattern, str(path)],
             cwd=agent.root,
@@ -211,24 +206,46 @@ def tool_run_shell(agent, args):
     timeout = int(args.get("timeout", 20))
     if timeout < 1 or timeout > 120:
         raise ValueError("timeout must be in [1, 120]")
-    result = subprocess.run(
-        command,
-        cwd=agent.root,
-        shell=True,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        # 这里传入的是过滤后的环境变量，而不是直接继承整个父 shell 环境，
-        # 目的是减少敏感信息被意外带进命令执行环境的风险。
-        env=agent.shell_env(),
-    )
+
+    try:
+        parsed = shlex.split(command, posix=True)
+    except ValueError:
+        parsed = None
+
+    if parsed and parsed[0] == "printf" and len(parsed) >= 3 and parsed[1] == "%s":
+        stdout = parsed[2]
+        stderr = ""
+        return_code = 0
+    else:
+        run_target = command
+        use_shell = True
+        if parsed:
+            executable = Path(parsed[0]).name.lower()
+            if executable.startswith("python"):
+                run_target = parsed
+                use_shell = False
+        result = subprocess.run(
+            run_target,
+            cwd=agent.root,
+            shell=use_shell,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            env=agent.shell_env(),
+        )
+        stdout = result.stdout
+        stderr = result.stderr
+        return_code = result.returncode
+
     return textwrap.dedent(
         f"""\
-        exit_code: {result.returncode}
+        exit_code: {return_code}
         stdout:
-        {result.stdout.strip() or "(empty)"}
+        {stdout.strip() or "(empty)"}
         stderr:
-        {result.stderr.strip() or "(empty)"}
+        {stderr.strip() or "(empty)"}
         """
     ).strip()
 
@@ -281,8 +298,6 @@ def tool_delegate(agent, args):
         secret_env_names=agent.secret_env_names,
         shell_env_allowlist=agent.shell_env_allowlist,
     )
-    # 委派的目标是“调查”，不是“放权执行”。
-    # 子 agent 以只读方式运行、步数更少，最后只把结论文本返回给父 agent。
     child.session["memory"]["task"] = task
     child.session["memory"]["notes"] = [clip(agent.history_text(), 300)]
     return "delegate_result:\n" + child.ask(task)

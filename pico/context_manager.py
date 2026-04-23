@@ -9,6 +9,8 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 
+from . import memory as memorylib
+
 
 DEFAULT_TOTAL_BUDGET = 12000
 DEFAULT_SECTION_BUDGETS = {
@@ -184,8 +186,7 @@ class ContextManager:
         else:
             relevant_lines.append("- none")
         relevant_raw = "\n".join(relevant_lines)
-        history = list(getattr(self.agent, "session", {}).get("history", []))
-        history_raw = self._raw_history_text(history)
+        history_render = self._render_history_section(1_000_000)
         return {
             "prefix": SectionRender(raw=section_texts["prefix"], budget=len(section_texts["prefix"]), rendered=section_texts["prefix"], details={}),
             "memory": SectionRender(raw=section_texts["memory"], budget=len(section_texts["memory"]), rendered=section_texts["memory"], details={}),
@@ -201,7 +202,12 @@ class ContextManager:
                     "note_budget": 0,
                 },
             ),
-            "history": SectionRender(raw=history_raw, budget=len(history_raw), rendered=history_raw, details={"rendered_entries": []}),
+            "history": SectionRender(
+                raw=history_render.raw,
+                budget=history_render.raw_chars,
+                rendered=history_render.rendered,
+                details=history_render.details,
+            ),
             CURRENT_REQUEST_SECTION: SectionRender(
                 raw=section_texts[CURRENT_REQUEST_SECTION],
                 budget=0,
@@ -294,38 +300,49 @@ class ContextManager:
         raw = self._raw_history_text(history)
         if not history:
             rendered = "Transcript:\n- empty"
-            return SectionRender(raw=raw, budget=budget, rendered=rendered, details={"rendered_entries": []})
+            return SectionRender(
+                raw=raw,
+                budget=budget,
+                rendered=rendered,
+                details={
+                    "rendered_entries": [],
+                    "recent_window": 6,
+                    "recent_start": 0,
+                    "older_entries_count": 0,
+                    "collapsed_duplicate_reads": 0,
+                    "reused_file_summary_count": 0,
+                    "summarized_tool_count": 0,
+                },
+            )
 
         # 优先保留最近的历史，因为下一步决策通常最依赖刚刚发生的工具结果。
         recent_window = 6
         recent_start = max(0, len(history) - recent_window)
+        older_history = history[:recent_start]
+        recent_history = history[recent_start:]
+        older_entries, collapsed_duplicate_reads, reused_file_summary_count, summarized_tool_count = self._summarize_older_history(older_history)
         rendered_entries = []
-        for index in reversed(range(len(history))):
-            item = history[index]
-            recent = index >= recent_start
-            line_limit = 900 if recent else 60
-            candidate_lines = self._render_history_item(item, line_limit)
+        for item in reversed(recent_history):
+            candidate_lines = self._render_history_item(item, 900)
             candidate_entries = candidate_lines + rendered_entries
             candidate_rendered = "\n".join(["Transcript:", *candidate_entries])
             if len(candidate_rendered) <= budget:
                 rendered_entries = candidate_entries
                 continue
-            if recent:
-                available = budget - len("Transcript:")
-                if rendered_entries:
-                    available -= sum(len(line) + 1 for line in rendered_entries)
-                available = max(20, available - 1)
-                candidate_lines = self._render_history_item(item, available)
-                candidate_entries = candidate_lines + rendered_entries
-                candidate_rendered = "\n".join(["Transcript:", *candidate_entries])
-                if len(candidate_rendered) <= budget:
-                    rendered_entries = candidate_entries
-            else:
-                smaller_lines = self._render_history_item(item, 20)
-                smaller_entries = smaller_lines + rendered_entries
-                smaller_rendered = "\n".join(["Transcript:", *smaller_entries])
-                if len(smaller_rendered) <= budget:
-                    rendered_entries = smaller_entries
+            available = budget - len("Transcript:")
+            if rendered_entries:
+                available -= sum(len(line) + 1 for line in rendered_entries)
+            available = max(20, available - 1)
+            candidate_lines = self._render_history_item(item, available)
+            candidate_entries = candidate_lines + rendered_entries
+            candidate_rendered = "\n".join(["Transcript:", *candidate_entries])
+            if len(candidate_rendered) <= budget:
+                rendered_entries = candidate_entries
+        for entry in reversed(older_entries):
+            candidate_entries = [entry] + rendered_entries
+            candidate_rendered = "\n".join(["Transcript:", *candidate_entries])
+            if len(candidate_rendered) <= budget:
+                rendered_entries = candidate_entries
         rendered = "\n".join(["Transcript:", *rendered_entries])
 
         if len(rendered) > budget and budget > 0:
@@ -339,8 +356,66 @@ class ContextManager:
                 "recent_window": recent_window,
                 "recent_start": recent_start,
                 "rendered_entries": rendered_entries,
+                "older_entries_count": len(older_entries),
+                "collapsed_duplicate_reads": collapsed_duplicate_reads,
+                "reused_file_summary_count": reused_file_summary_count,
+                "summarized_tool_count": summarized_tool_count,
             },
         )
+
+    def _summarize_older_history(self, history):
+        rendered_entries = []
+        seen_reads = set()
+        collapsed_duplicate_reads = 0
+        reused_file_summary_count = 0
+        summarized_tool_count = 0
+        memory_state = {}
+        if hasattr(self.agent, "memory") and hasattr(self.agent.memory, "to_dict"):
+            memory_state = self.agent.memory.to_dict().get("file_summaries", {})
+
+        for item in history:
+            if item["role"] != "tool":
+                rendered_entries.append(self._render_history_item(item, 60)[0])
+                continue
+            if item["name"] == "read_file":
+                args_key = json.dumps(item.get("args", {}), sort_keys=True)
+                if args_key in seen_reads:
+                    collapsed_duplicate_reads += 1
+                    continue
+                seen_reads.add(args_key)
+                path = str(item.get("args", {}).get("path", "")).strip()
+                summary, reused = self._file_summary_for_history(path, memory_state, item.get("content", ""))
+                if reused:
+                    reused_file_summary_count += 1
+                rendered_entries.append(f"[tool:read_file] {path} -> {summary}")
+                summarized_tool_count += 1
+                continue
+            rendered_entries.append(self._summarize_tool_item(item))
+            summarized_tool_count += 1
+
+        return rendered_entries, collapsed_duplicate_reads, reused_file_summary_count, summarized_tool_count
+
+    def _file_summary_for_history(self, path, memory_state, content):
+        summary_entry = memory_state.get(path, {})
+        summary = str(summary_entry.get("summary", "")).strip()
+        if summary:
+            workspace_root = getattr(getattr(self.agent, "memory", None), "workspace_root", None)
+            freshness = summary_entry.get("freshness")
+            current_freshness = memorylib.file_freshness(path, workspace_root)
+            if freshness in (None, current_freshness):
+                return summary, True
+        return memorylib.summarize_read_result(content), False
+
+    def _summarize_tool_item(self, item):
+        args = item.get("args", {})
+        if item["name"] == "run_shell":
+            command = str(args.get("command", "")).strip() or item["name"]
+            lines = [line.strip() for line in str(item.get("content", "")).splitlines() if line.strip()]
+            meaningful = [line for line in lines if line not in {"stdout:", "stderr:"} and not line.startswith("exit_code:")]
+            summary = " | ".join(meaningful[:3]) or "(empty)"
+            return f"[tool:{item['name']}] {command} -> {summary}"
+        preview = memorylib.summarize_read_result(item.get("content", ""), limit=120)
+        return f"[tool:{item['name']}] {json.dumps(args, sort_keys=True)} -> {preview}"
 
     def _raw_history_text(self, history):
         if not history:
@@ -406,6 +481,14 @@ class ContextManager:
                 "rendered_chars": rendered["relevant_memory"].rendered_chars,
                 "rendered_notes": list(rendered["relevant_memory"].details.get("rendered_notes", [])),
                 "rendered_count": int(rendered["relevant_memory"].details.get("rendered_count", 0)),
+            },
+            "history": {
+                "raw_chars": rendered["history"].raw_chars,
+                "rendered_chars": rendered["history"].rendered_chars,
+                "older_entries_count": int(rendered["history"].details.get("older_entries_count", 0)),
+                "collapsed_duplicate_reads": int(rendered["history"].details.get("collapsed_duplicate_reads", 0)),
+                "reused_file_summary_count": int(rendered["history"].details.get("reused_file_summary_count", 0)),
+                "summarized_tool_count": int(rendered["history"].details.get("summarized_tool_count", 0)),
             },
             "current_request": {
                 "text": user_message,

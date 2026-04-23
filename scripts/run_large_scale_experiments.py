@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# ruff: noqa: E402
 import argparse
 import json
 import sys
@@ -13,7 +14,7 @@ from pico.metrics import (
     render_large_scale_experiment_report,
     render_resume_metrics_markdown,
     run_provider_experiments,
-)
+)  # noqa: E402
 
 
 def build_arg_parser():

@@ -51,7 +51,7 @@ DEFAULT_OLLAMA_HOST = "http://127.0.0.1:11434"
 DEFAULT_OPENAI_MODEL = "gpt-5.4"
 DEFAULT_OPENAI_BASE_URL = "https://www.right.codes/codex/v1"
 DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-4-6"
-DEFAULT_ANTHROPIC_BASE_URL = "https://www.right.codes/claude/v1"
+DEFAULT_ANTHROPIC_BASE_URL = "https://www.right.codes/claude-aws/v1"
 
 
 def _effective_model(args, provider):
@@ -187,7 +187,7 @@ def build_agent(args):
     # 还是创建一个新的 Pico 实例。
     configured_secret_names = set(DEFAULT_SECRET_ENV_NAMES)
     configured_secret_names.update(str(name).upper() for name in args.secret_env_names)
-    extra_names = os.environ.get("PICO_SECRET_ENV_NAMES", "")
+    extra_names = os.environ.get("PICO_SECRET_ENV_NAMES", "") or os.environ.get("MINI_CODING_AGENT_SECRET_ENV_NAMES", "")
     if extra_names.strip():
         configured_secret_names.update(
             item.strip().upper()

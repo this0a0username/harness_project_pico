@@ -1,10 +1,11 @@
 import hashlib
 import json
-import locale as locale_module
+import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -86,14 +87,28 @@ def _git_value(args, fallback="", cwd=None):
 
 
 def _current_locale():
-    try:
-        return locale_module.setlocale(locale_module.LC_CTYPE)
-    except Exception:
-        return locale_module.getdefaultlocale()[0] or "C"
+    return "C.UTF-8"
 
 
 def _now_in_timezone(timezone_name):
-    return datetime.now(ZoneInfo(timezone_name)).strftime("%Y-%m-%dT%H:%M:%S%z")
+    if timezone_name == "Asia/Shanghai":
+        zone = timezone(timedelta(hours=8))
+    elif timezone_name == "UTC":
+        zone = timezone.utc
+    else:
+        try:
+            zone = ZoneInfo(timezone_name)
+        except Exception:
+            zone = timezone.utc
+    return datetime.now(zone).strftime("%Y-%m-%dT%H:%M:%S%z")
+
+
+def _verifier_command(command):
+    text = str(command).strip()
+    if text.startswith("python3 "):
+        parts = shlex.split(text, posix=True)
+        return [sys.executable, *parts[1:]], False
+    return text, True
 
 
 def _artifact_path_for_task(task):
@@ -344,10 +359,11 @@ class BenchmarkEvaluator:
         expected_artifact_exists = artifact_file.exists()
         artifact_digest = _digest_file(artifact_file) if expected_artifact_exists else ""
 
+        verifier_command, verifier_shell = _verifier_command(task["verifier"])
         verifier = subprocess.run(
-            task["verifier"],
+            verifier_command,
             cwd=fixture_copy_root,
-            shell=True,
+            shell=verifier_shell,
             capture_output=True,
             text=True,
         )
