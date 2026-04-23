@@ -394,6 +394,58 @@ def test_openai_compatible_client_posts_expected_responses_payload():
     }
 
 
+def test_openai_compatible_client_posts_expected_chat_completions_payload():
+    captured = {}
+
+    class FakeResponse:
+        headers = {"Content-Type": "application/json"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def read(self):
+            return json.dumps({"choices": [{"message": {"content": "<final>ok</final>"}}]}).encode("utf-8")
+
+    def fake_urlopen(request, timeout):
+        captured["url"] = request.full_url
+        captured["timeout"] = timeout
+        captured["headers"] = dict(request.headers)
+        captured["body"] = json.loads(request.data.decode("utf-8"))
+        return FakeResponse()
+
+    client = OpenAICompatibleModelClient(
+        model="qwen3.5-flash",
+        base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+        api_key="sk-test",
+        temperature=0.2,
+        timeout=30,
+        api_style="chat_completions",
+    )
+
+    with patch("urllib.request.urlopen", fake_urlopen):
+        result = client.complete("hello", 42)
+
+    assert result == "<final>ok</final>"
+    assert captured["url"] == "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
+    assert captured["timeout"] == 30
+    assert captured["headers"]["Authorization"] == "Bearer sk-test"
+    assert captured["body"] == {
+        "model": "qwen3.5-flash",
+        "messages": [
+            {
+                "role": "user",
+                "content": "hello",
+            }
+        ],
+        "max_tokens": 42,
+        "stream": False,
+        "temperature": 0.2,
+    }
+
+
 def test_openai_compatible_client_sends_prompt_cache_fields_and_records_usage():
     captured = {}
 

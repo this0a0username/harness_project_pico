@@ -86,6 +86,20 @@ def _normalize_versioned_base_url(base_url):
     return base
 
 
+def _normalize_openai_api_style(api_style):
+    style = str(api_style or "responses").strip().lower().replace("-", "_")
+    aliases = {
+        "response": "responses",
+        "responses": "responses",
+        "chat": "chat_completions",
+        "chat_completion": "chat_completions",
+        "chat_completions": "chat_completions",
+    }
+    if style not in aliases:
+        raise ValueError("openai api style must be 'responses' or 'chat_completions'")
+    return aliases[style]
+
+
 def _extract_openai_text(data):
     if data.get("output_text"):
         return data["output_text"]
@@ -222,15 +236,16 @@ def _extract_usage_cache_details(data):
 
 
 class OpenAICompatibleModelClient:
-    def __init__(self, model, base_url, api_key, temperature, timeout):
+    def __init__(self, model, base_url, api_key, temperature, timeout, api_style="responses"):
         self.model = model
         self.base_url = _normalize_versioned_base_url(base_url)
         self.api_key = api_key
         self.temperature = temperature
         self.timeout = timeout
+        self.api_style = _normalize_openai_api_style(api_style)
         # 当前只在明确支持 prompt cache 语义的后端上启用这条链路，
         # 避免对不支持的后端传一个“看起来统一、其实没意义”的伪参数。
-        self.supports_prompt_cache = any(host in self.base_url for host in ("openai.com", "right.codes"))
+        self.supports_prompt_cache = self.api_style == "responses" and any(host in self.base_url for host in ("openai.com", "right.codes"))
         self.last_completion_metadata = {}
 
     def complete(self, prompt, max_new_tokens, prompt_cache_key=None, prompt_cache_retention=None):
@@ -251,22 +266,37 @@ class OpenAICompatibleModelClient:
         落到 provider API 的地方。
         """
         self.last_completion_metadata = {}
-        payload = {
-            "model": self.model,
-            "input": [
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "input_text",
-                            "text": prompt,
-                        }
-                    ],
-                }
-            ],
-            "max_output_tokens": max_new_tokens,
-            "stream": False,
-        }
+        if self.api_style == "chat_completions":
+            payload = {
+                "model": self.model,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": prompt,
+                    }
+                ],
+                "max_tokens": max_new_tokens,
+                "stream": False,
+            }
+            endpoint = "/chat/completions"
+        else:
+            payload = {
+                "model": self.model,
+                "input": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "input_text",
+                                "text": prompt,
+                            }
+                        ],
+                    }
+                ],
+                "max_output_tokens": max_new_tokens,
+                "stream": False,
+            }
+            endpoint = "/responses"
         if self.temperature is not None:
             payload["temperature"] = self.temperature
         # runtime 传入的是“稳定前缀”的签名，而不是整段 prompt 的签名。
@@ -281,7 +311,7 @@ class OpenAICompatibleModelClient:
             headers["Authorization"] = f"Bearer {self.api_key}"
 
         request = urllib.request.Request(
-            self.base_url + "/responses",
+            self.base_url + endpoint,
             data=json.dumps(payload).encode("utf-8"),
             headers=headers,
             method="POST",
