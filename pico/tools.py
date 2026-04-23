@@ -1,5 +1,6 @@
 """Tool definitions and execution helpers for the local agent runtime."""
 
+import re
 import shlex
 import shutil
 import subprocess
@@ -166,6 +167,29 @@ def tool_read_file(agent, args):
     return f"# {path.relative_to(agent.root)}\n{body}"
 
 
+def _maybe_undecorate_read_file_output(content, path, root):
+    lines = str(content).splitlines()
+    if len(lines) < 2:
+        return content
+    numbered_lines = [re.match(r"^\s*\d+:\s?(.*)$", line) for line in lines]
+    if all(numbered_lines):
+        suffix = "\n" if str(content).endswith("\n") else ""
+        return "\n".join(match.group(1) for match in numbered_lines) + suffix
+    expected_path = Path(path).resolve().relative_to(Path(root).resolve()).as_posix()
+    header_path = lines[0].removeprefix("#").strip().replace("\\", "/")
+    if header_path != expected_path:
+        return content
+
+    restored = []
+    for line in lines[1:]:
+        match = re.match(r"^\s*\d+:\s?(.*)$", line)
+        if not match:
+            return content
+        restored.append(match.group(1))
+    suffix = "\n" if str(content).endswith("\n") else ""
+    return "\n".join(restored) + suffix
+
+
 def tool_search(agent, args):
     pattern = str(args.get("pattern", "")).strip()
     if not pattern:
@@ -248,7 +272,7 @@ def tool_run_shell(agent, args):
 
 def tool_write_file(agent, args):
     path = agent.path(args["path"])
-    content = str(args["content"])
+    content = _maybe_undecorate_read_file_output(str(args["content"]), path, agent.root)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
     return f"wrote {path.relative_to(agent.root)} ({len(content)} chars)"

@@ -243,6 +243,40 @@ def test_patch_file_replaces_exact_match(tmp_path):
     assert file_path.read_text(encoding="utf-8") == "hello agent\n"
 
 
+def test_write_file_strips_accidental_read_file_display_format(tmp_path):
+    file_path = tmp_path / "sample.txt"
+    file_path.write_text("old\n", encoding="utf-8")
+    agent = build_agent(tmp_path, [])
+
+    result = agent.run_tool(
+        "write_file",
+        {
+            "path": "sample.txt",
+            "content": "# sample.txt\n   1: alpha\n   2: patched\n   3: omega",
+        },
+    )
+
+    assert result == "wrote sample.txt (19 chars)"
+    assert file_path.read_text(encoding="utf-8") == "alpha\npatched\nomega"
+
+
+def test_write_file_strips_accidental_numbered_read_lines(tmp_path):
+    file_path = tmp_path / "sample.txt"
+    file_path.write_text("old\n", encoding="utf-8")
+    agent = build_agent(tmp_path, [])
+
+    result = agent.run_tool(
+        "write_file",
+        {
+            "path": "sample.txt",
+            "content": "   1: alpha\n   2: patched\n   3: omega",
+        },
+    )
+
+    assert result == "wrote sample.txt (19 chars)"
+    assert file_path.read_text(encoding="utf-8") == "alpha\npatched\nomega"
+
+
 def test_invalid_risky_tool_does_not_prompt_for_approval(tmp_path):
     agent = build_agent(tmp_path, [], approval_policy="ask")
 
