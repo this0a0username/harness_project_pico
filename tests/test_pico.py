@@ -812,6 +812,31 @@ def test_build_agent_uses_openai_provider_by_default(tmp_path):
     assert agent.model_client is fake_client
 
 
+def test_build_agent_loads_openai_settings_from_dotenv(tmp_path):
+    (tmp_path / ".env").write_text(
+        "\n".join(
+            [
+                "OPENAI_API_BASE=https://dashscope.aliyuncs.com/compatible-mode/v1",
+                "OPENAI_API_KEY=sk-from-dotenv",
+                "OPENAI_MODEL=qwen3.5-flash",
+                "OPENAI_API_STYLE=chat_completions",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    args = mini_pkg.build_arg_parser().parse_args(["--cwd", str(tmp_path)])
+
+    with patch.dict(os.environ, {}, clear=True):
+        with patch("pico.cli.OpenAICompatibleModelClient") as mock_openai:
+            mini_pkg.build_agent(args)
+
+    mock_openai.assert_called_once()
+    assert mock_openai.call_args.kwargs["model"] == "qwen3.5-flash"
+    assert mock_openai.call_args.kwargs["base_url"] == "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    assert mock_openai.call_args.kwargs["api_key"] == "sk-from-dotenv"
+    assert mock_openai.call_args.kwargs["api_style"] == "chat_completions"
+
+
 def test_successful_run_persists_run_artifacts_and_stop_reason(tmp_path):
     (tmp_path / "hello.txt").write_text("alpha\nbeta\n", encoding="utf-8")
     agent = build_agent(
