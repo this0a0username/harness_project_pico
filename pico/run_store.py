@@ -68,6 +68,22 @@ class RunStore:
     def load_report(self, task_id):
         return json.loads(self.report_path(task_id).read_text(encoding="utf-8"))
 
+    def load_trace(self, task_id):
+        lines = [
+            line.strip()
+            for line in self.trace_path(task_id).read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        records = []
+        for index, line in enumerate(lines):
+            try:
+                records.append(json.loads(line))
+            except json.JSONDecodeError:
+                if index == len(lines) - 1:
+                    break
+                raise
+        return records
+
     def _write_json_atomic(self, path, payload):
         # 原子写：先写临时文件，再 replace。
         # 这样即使中途异常，也不容易留下半截 JSON。

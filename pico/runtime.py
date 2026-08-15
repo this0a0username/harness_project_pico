@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+from .config import load_database_config
 from . import memory as memorylib
 from .context_manager import ContextManager
 from .run_store import RunStore
@@ -101,6 +102,8 @@ class Pico:
         shell_env_allowlist=None,
         secret_env_names=None,
         feature_flags=None,
+        database_config=None,
+        memory_indexer=None,
     ):
         self.model_client = model_client
         self.workspace = workspace
@@ -114,6 +117,12 @@ class Pico:
         self.read_only = read_only
         self.shell_env_allowlist = tuple(shell_env_allowlist or DEFAULT_SHELL_ENV_ALLOWLIST)
         self.secret_env_names = {str(name).upper() for name in (secret_env_names or ())}
+        self.database_config = database_config or load_database_config()
+        self.memory_indexer = None
+        self._memory_index_connection = None
+        self.memory_index_dirty = False
+        self.memory_index_sync_failures = []
+        self._pending_memory_index_sync = set()
         self.feature_flags = dict(DEFAULT_FEATURE_FLAGS)
         if feature_flags:
             self.feature_flags.update({str(key): bool(value) for key, value in feature_flags.items()})
@@ -149,6 +158,8 @@ class Pico:
             "workspace_changed": False,
             "prefix_changed": False,
         }
+        self._init_memory_index_pipeline(memory_indexer)
+        self._sync_memory_index_full(startup=True)
 
     @classmethod
     def from_session(cls, model_client, workspace, session_store, session_id, **kwargs):
@@ -207,6 +218,119 @@ class Pico:
         invalidated = self.memory.invalidate_stale_file_summaries()
         self.session["memory"] = self.memory.to_dict()
         return invalidated
+
+    def _init_memory_index_pipeline(self, memory_indexer=None):
+        if self.database_config.memory_backend == "local":
+            return
+        if memory_indexer is not None:
+            self.memory_indexer = memory_indexer
+            return
+
+        from .db.connection import PostgresConnection
+        from .db.memory_repository import MemoryRepository
+        from .memory_indexer import MemoryIndexer
+
+        connection = PostgresConnection(self.database_config)
+        try:
+            connection.connect()
+            connection.ping()
+            connection.get_pgvector_version()
+            connection.get_schema_version()
+        except Exception:
+            connection.close()
+            raise
+        repository = MemoryRepository(connection)
+        self._memory_index_connection = connection
+        self.memory_indexer = MemoryIndexer(
+            repository,
+            self.prefix_state.workspace_fingerprint,
+            workspace_root=self.root,
+        )
+
+    def close(self):
+        if self._memory_index_connection is not None:
+            self._memory_index_connection.close()
+            self._memory_index_connection = None
+
+    def _memory_index_state(self):
+        self.session["memory"] = self.memory.to_dict()
+        return self.session["memory"]
+
+    def _sync_memory_index_full(self, *, startup=False):
+        if self.memory_indexer is None:
+            return {}
+        try:
+            state = self._memory_index_state()
+            session_id = self.session["id"]
+            results = {
+                "task_summary": self.memory_indexer.sync_task_summary(state, session_id),
+                "episodic_note": self.memory_indexer.sync_episodic_notes(state, session_id),
+                "file_summary": self.memory_indexer.sync_file_summaries(state),
+                "durable_topic": self.memory_indexer.sync_durable_topics(),
+            }
+            self.memory_index_dirty = False
+            self._pending_memory_index_sync.clear()
+            return results
+        except Exception as exc:
+            if startup:
+                raise RuntimeError("PostgreSQL memory index startup reconciliation failed") from exc
+            self._record_memory_index_sync_failure("full", exc)
+            return {}
+
+    def _queue_memory_index_sync(self, *memory_types):
+        if self.memory_indexer is None:
+            return
+        self._pending_memory_index_sync.update(str(item) for item in memory_types if str(item).strip())
+
+    def _sync_memory_index_kind(self, memory_type, state):
+        session_id = self.session["id"]
+        if memory_type == "task_summary":
+            return self.memory_indexer.sync_task_summary(state, session_id)
+        if memory_type == "episodic_note":
+            return self.memory_indexer.sync_episodic_notes(state, session_id)
+        if memory_type == "file_summary":
+            return self.memory_indexer.sync_file_summaries(state)
+        if memory_type == "durable_topic":
+            return self.memory_indexer.sync_durable_topics()
+        raise ValueError(f"unknown memory index sync type: {memory_type}")
+
+    def _flush_memory_index_sync(self, *, task_state=None):
+        if self.memory_indexer is None or not self._pending_memory_index_sync:
+            return {}
+        state = self._memory_index_state()
+        results = {}
+        for memory_type in ("task_summary", "episodic_note", "file_summary", "durable_topic"):
+            if memory_type not in self._pending_memory_index_sync:
+                continue
+            try:
+                results[memory_type] = self._sync_memory_index_kind(memory_type, state)
+                self._pending_memory_index_sync.discard(memory_type)
+            except Exception as exc:
+                self._record_memory_index_sync_failure(memory_type, exc, task_state=task_state)
+        if not self._pending_memory_index_sync:
+            self.memory_index_dirty = False
+        return results
+
+    def _sync_memory_index_after_persistence(self, *memory_types, task_state=None):
+        if self.memory_indexer is None:
+            return {}
+        self._queue_memory_index_sync(*memory_types)
+        return self._flush_memory_index_sync(task_state=task_state)
+
+    def _record_memory_index_sync_failure(self, memory_type, exc, *, task_state=None):
+        self.memory_index_dirty = True
+        failure = {
+            "memory_type": str(memory_type),
+            "session_id": self.session.get("id", ""),
+            "workspace_fingerprint": self.prefix_state.workspace_fingerprint,
+            "error_type": exc.__class__.__name__,
+            "message": clip(str(exc), 300),
+        }
+        self.memory_index_sync_failures.append(failure)
+        active_task_state = task_state or self.current_task_state
+        if active_task_state is not None:
+            self.emit_trace(active_task_state, "memory_index_sync_failed", failure)
+        return failure
 
     def evaluate_resume_state(self):
         previous_resume_state = dict(self.session.get("resume_state", {}) or {})
@@ -670,8 +794,10 @@ class Pico:
             summary = memorylib.summarize_read_result(result)
             self.memory.set_file_summary(canonical_path, summary)
             self.memory.append_note(summary, tags=(canonical_path,), source=canonical_path)
+            self._queue_memory_index_sync("file_summary", "episodic_note")
         elif name in {"write_file", "patch_file"}:
             self.memory.invalidate_file_summary(canonical_path)
+            self._queue_memory_index_sync("file_summary")
 
     def note_tool(self, name, args, result):
         self.update_memory_after_tool(name, args, result)
@@ -691,6 +817,7 @@ class Pico:
         tags = ["process", status, *affected_paths]
         self.memory.append_note(text, tags=tuple(tags), source=name, kind="process")
         self.session["memory"] = self.memory.to_dict()
+        self._queue_memory_index_sync("episodic_note")
 
     def reject_durable_reason(self, note_text):
         text = str(note_text or "").strip()
@@ -748,9 +875,12 @@ class Pico:
         promotions, rejections = self.extract_durable_promotions(user_message, final_answer)
         promoted, superseded = self.memory.promote_durable(promotions)
         self.session["memory"] = self.memory.to_dict()
+        self.session_path = self.session_store.save(self.session)
         self.last_durable_promotions = promoted
         self.last_durable_rejections = rejections
         self.last_durable_superseded = superseded
+        if promoted or superseded:
+            self._sync_memory_index_after_persistence("durable_topic")
         return promoted, rejections, superseded
 
     def ask(self, user_message):
@@ -776,6 +906,9 @@ class Pico:
         run_started_at = time.monotonic()
         self.memory.set_task_summary(user_message)
         self.record({"role": "user", "content": user_message, "created_at": now()})
+        self.session["memory"] = self.memory.to_dict()
+        self.session_path = self.session_store.save(self.session)
+        self._sync_memory_index_after_persistence("task_summary")
 
         task_state = TaskState.create(run_id=self.new_run_id(), task_id=self.new_task_id(), user_request=user_message)
         task_state.resume_status = self.resume_state.get("status", CHECKPOINT_NONE_STATUS)
@@ -910,6 +1043,9 @@ class Pico:
                         "created_at": now(),
                     }
                 )
+                self.session["memory"] = self.memory.to_dict()
+                self.session_path = self.session_store.save(self.session)
+                self._flush_memory_index_sync(task_state=task_state)
                 self.run_store.write_task_state(task_state)
                 self.emit_trace(
                     task_state,
@@ -1161,6 +1297,9 @@ class Pico:
             "durable_promotions": list(self.last_durable_promotions),
             "durable_rejections": list(self.last_durable_rejections),
             "durable_superseded": list(self.last_durable_superseded),
+            "memory_index_backend": self.database_config.memory_backend,
+            "memory_index_dirty": bool(self.memory_index_dirty),
+            "memory_index_sync_failures": list(self.memory_index_sync_failures),
             "redacted_env": self.detected_secret_env_summary(),
         }
 

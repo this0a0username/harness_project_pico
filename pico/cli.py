@@ -10,7 +10,6 @@ import os
 import shutil
 import sys
 import textwrap
-from pathlib import Path
 
 from .models import AnthropicCompatibleModelClient, OllamaModelClient, OpenAICompatibleModelClient
 from .runtime import Pico, SessionStore
@@ -58,36 +57,6 @@ LEGACY_SECRET_ENV_NAMES_VAR = "MINI_CODING_AGENT_SECRET_ENV_NAMES"
 SECRET_ENV_NAMES_VAR = "PICO_SECRET_ENV_NAMES"
 
 
-def _strip_env_value(value):
-    value = value.strip()
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
-        return value[1:-1]
-    return value
-
-
-def load_dotenv(path):
-    env_path = Path(path)
-    if env_path.is_dir():
-        env_path = env_path / ".env"
-    if not env_path.is_file():
-        return False
-
-    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        if line.startswith("export "):
-            line = line[len("export "):].strip()
-        if "=" not in line:
-            continue
-        name, value = line.split("=", 1)
-        name = name.strip()
-        if not name or name in os.environ:
-            continue
-        os.environ[name] = _strip_env_value(value)
-    return True
-
-
 def _effective_model(args, provider):
     # 模型选择优先级：
     # 1. 用户显式传入 --model
@@ -118,8 +87,9 @@ def _first_env(*names):
 
 
 def _configured_secret_names(args):
-    configured_secret_names = set(DEFAULT_SECRET_ENV_NAMES)
-    configured_secret_names.update(str(name).upper() for name in args.secret_env_names)
+    configured_secret_names: set[str] = set(DEFAULT_SECRET_ENV_NAMES)
+    parser_secret_names = getattr(args, "secret_env_names", None) or ()
+    configured_secret_names.update(str(name).upper() for name in parser_secret_names)
     extra_names = os.environ.get(SECRET_ENV_NAMES_VAR, "")
     if not extra_names.strip():
         extra_names = os.environ.get(LEGACY_SECRET_ENV_NAMES_VAR, "")
@@ -140,24 +110,26 @@ def _build_model_client(args):
         model = _effective_model(args, provider)
         base_url = getattr(args, "base_url", None) or os.environ.get("OPENAI_API_BASE") or DEFAULT_OPENAI_BASE_URL
         api_key = os.environ.get("OPENAI_API_KEY", "")
+        timeout = getattr(args, "openai_timeout", 300)
         return OpenAICompatibleModelClient(
             model=model,
             base_url=base_url,
             api_key=api_key,
             temperature=args.temperature,
-            timeout=getattr(args, "openai_timeout", getattr(args, "ollama_timeout", 300)),
+            timeout=timeout,
             api_style=getattr(args, "api_style", None) or os.environ.get("OPENAI_API_STYLE") or DEFAULT_OPENAI_API_STYLE,
         )
     if provider == "anthropic":
         model = _effective_model(args, provider)
         base_url = getattr(args, "base_url", None) or os.environ.get("ANTHROPIC_API_BASE") or DEFAULT_ANTHROPIC_BASE_URL
         api_key = _first_env("ANTHROPIC_API_KEY", "RIGHT_CODES_API_KEY", "OPENAI_API_KEY")
+        timeout = getattr(args, "openai_timeout", 300)
         return AnthropicCompatibleModelClient(
             model=model,
             base_url=base_url,
             api_key=api_key,
             temperature=args.temperature,
-            timeout=getattr(args, "openai_timeout", getattr(args, "ollama_timeout", 300)),
+            timeout=timeout,
         )
 
     model = _effective_model(args, provider)
@@ -235,7 +207,6 @@ def build_agent(args):
     # 这里是 CLI 到 runtime 的装配点：
     # 先整理 secret 名单，再采集工作区快照，随后决定是恢复旧 session
     # 还是创建一个新的 Pico 实例。
-    load_dotenv(args.cwd)
     configured_secret_names = _configured_secret_names(args)
     workspace = WorkspaceContext.build(args.cwd)
     store = SessionStore(workspace.repo_root + "/.pico/sessions")
@@ -356,3 +327,4 @@ def main(argv=None):
             print(agent.ask(user_input))
         except RuntimeError as exc:
             print(str(exc), file=sys.stderr)
+            continue

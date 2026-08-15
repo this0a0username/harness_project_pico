@@ -126,6 +126,16 @@ def test_cli_build_agent_reads_secret_names_from_environment_config(tmp_path):
         assert agent.secret_env_summary()["secret_env_names"] == ["MCA_CUSTOM_SECRET"]
 
 
+def test_cli_configured_secret_names_tolerates_missing_parser_field():
+    class Args:
+        pass
+
+    with patch.dict(os.environ, {}, clear=True):
+        names = mini_cli._configured_secret_names(Args())
+
+    assert names == sorted(mini_cli.DEFAULT_SECRET_ENV_NAMES)
+
+
 def test_run_shell_uses_allowlisted_environment_only(tmp_path):
     secret = "shh-allowlist-secret"
     agent = build_agent(tmp_path, [], approval_policy="auto")

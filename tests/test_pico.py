@@ -745,6 +745,7 @@ def test_build_agent_uses_openai_provider_and_model_override(tmp_path):
     assert mock_openai.call_args.kwargs["model"] == "override-model"
     assert mock_openai.call_args.kwargs["base_url"] == "https://www.right.codes/codex/v1"
     assert mock_openai.call_args.kwargs["api_key"] == "sk-test"
+    assert mock_openai.call_args.kwargs["timeout"] == 300
     assert agent.model_client is fake_client
 
 
@@ -771,7 +772,7 @@ def test_build_agent_uses_anthropic_provider_and_openai_key_fallback(tmp_path):
             "base_url": None,
             "host": "http://127.0.0.1:11434",
             "ollama_timeout": 300,
-            "openai_timeout": 300,
+            "openai_timeout": 123,
             "temperature": 0.2,
             "top_p": 0.9,
             "resume": None,
@@ -803,6 +804,7 @@ def test_build_agent_uses_anthropic_provider_and_openai_key_fallback(tmp_path):
     assert mock_anthropic.call_args.kwargs["model"] == "claude-sonnet-4-5-20250929"
     assert mock_anthropic.call_args.kwargs["base_url"] == "https://www.right.codes/claude/v1"
     assert mock_anthropic.call_args.kwargs["api_key"] == "sk-openai-fallback"
+    assert mock_anthropic.call_args.kwargs["timeout"] == 123
     assert agent.model_client is fake_client
 
 
@@ -846,28 +848,26 @@ def test_build_agent_uses_openai_provider_by_default(tmp_path):
     assert agent.model_client is fake_client
 
 
-def test_build_agent_loads_openai_settings_from_dotenv(tmp_path):
-    (tmp_path / ".env").write_text(
-        "\n".join(
-            [
-                "OPENAI_API_BASE=https://dashscope.aliyuncs.com/compatible-mode/v1",
-                "OPENAI_API_KEY=sk-from-dotenv",
-                "OPENAI_MODEL=qwen3.5-flash",
-                "OPENAI_API_STYLE=chat_completions",
-            ]
-        ),
-        encoding="utf-8",
-    )
+def test_build_agent_loads_openai_settings_from_process_environment(tmp_path):
     args = mini_pkg.build_arg_parser().parse_args(["--cwd", str(tmp_path)])
 
-    with patch.dict(os.environ, {}, clear=True):
+    with patch.dict(
+        os.environ,
+        {
+            "OPENAI_API_BASE": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "OPENAI_API_KEY": "sk-from-environ",
+            "OPENAI_MODEL": "qwen3.5-flash",
+            "OPENAI_API_STYLE": "chat_completions",
+        },
+        clear=True,
+    ):
         with patch("pico.cli.OpenAICompatibleModelClient") as mock_openai:
             mini_pkg.build_agent(args)
 
     mock_openai.assert_called_once()
     assert mock_openai.call_args.kwargs["model"] == "qwen3.5-flash"
     assert mock_openai.call_args.kwargs["base_url"] == "https://dashscope.aliyuncs.com/compatible-mode/v1"
-    assert mock_openai.call_args.kwargs["api_key"] == "sk-from-dotenv"
+    assert mock_openai.call_args.kwargs["api_key"] == "sk-from-environ"
     assert mock_openai.call_args.kwargs["api_style"] == "chat_completions"
 
 
